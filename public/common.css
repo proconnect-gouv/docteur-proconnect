@@ -143,3 +143,82 @@ main {
   align-items: flex-start;
   gap: 0.5rem;
 }
+
+.pc-bureau {
+  background-color: var(--background-alt-grey);
+}
+
+.pc-ordonnance {
+  padding: 1.5rem 1rem;
+  border: 1px solid var(--border-default-grey);
+  background-color: var(--background-default-grey);
+  box-shadow: 0 6px 18px rgba(0, 0, 18, 0.16);
+}
+
+.pc-ordonnance__prescripteur {
+  display: flex;
+  gap: 1rem;
+  align-items: flex-start;
+}
+
+.pc-ordonnance__patient {
+  margin: 1.5rem 0;
+  padding-left: 1rem;
+  border-left: 3px solid var(--border-action-high-blue-france);
+}
+
+.pc-ordonnance__titre {
+  margin: 1.5rem 0;
+  font-size: 1.5rem;
+  letter-spacing: 0.3em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.pc-ordonnance__motif {
+  white-space: pre-wrap;
+}
+
+.pc-ordonnance__analyses code {
+  word-break: break-all;
+}
+
+.pc-ordonnance__signature {
+  margin: 2rem 0 1.5rem;
+  text-align: right;
+}
+
+.pc-ordonnance__paraphe {
+  font-family: "Brush Script MT", "Segoe Script", cursive;
+  font-size: 2rem;
+  transform: rotate(-4deg);
+}
+
+.pc-ordonnance__mention {
+  color: var(--text-mention-grey);
+}
+
+@media (min-width: 48em) {
+  .pc-ordonnance {
+    padding: 3rem 3.5rem;
+  }
+
+  .pc-ordonnance__date {
+    text-align: right;
+  }
+}
+
+@media print {
+  .pc-bureau {
+    background-color: transparent;
+  }
+
+  .pc-ordonnance-actions {
+    display: none;
+  }
+
+  .pc-ordonnance {
+    border: none;
+    box-shadow: none;
+  }
+}

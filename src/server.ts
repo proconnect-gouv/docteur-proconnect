@@ -1,9 +1,29 @@
 import * as client from "openid-client";
 import type { AppConfig } from "./config";
 import { create_dev_oidc_handler } from "./dev/oidc_provider";
+import {
+  create_sealer,
+  patient_schema,
+  prescription_lifetime_ms,
+  prescription_schema,
+} from "./prescription";
 import type { SessionStore } from "./session";
-import { render_error } from "./views/error";
+import {
+  callback_session_missing,
+  csrf_invalid,
+  explain_error,
+  login_session_missing,
+  not_found,
+  prescription_incomplete,
+  prescription_expired,
+  prescription_unreadable,
+} from "./error_pages";
+import { error_page_schema, render_error, type ErrorPage } from "./views/error";
 import { render_home } from "./views/home";
+import {
+  render_prescription,
+  render_prescription_form,
+} from "./views/prescription";
 
 const root = import.meta.dir + "/..";
 
@@ -48,16 +68,28 @@ const log_error = (context: string, error: unknown): void => {
   }
 };
 
-const error_response = (
-  status: number,
-  title: string,
-  message: string,
-  pictogram?: string,
-): Response =>
-  new Response(render_error(status, title, message, pictogram), {
+const html_response = (html: string, status: number): Response =>
+  new Response(html, {
     status,
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
+
+const error_response = async (
+  page: ErrorPage,
+  config: Pick<AppConfig, "SESSION_SECRET">,
+): Promise<Response> =>
+  html_response(
+    render_error(
+      page,
+      render_prescription_form(
+        await create_sealer(config.SESSION_SECRET, "diagnostic").seal(page),
+      ),
+    ),
+    page.status,
+  );
+
+const plain_error_response = (page: ErrorPage): Response =>
+  html_response(render_error(page, ""), page.status);
 
 // sessionId binding is not yet implemented in Bun 1.3.14 — encode session_id
 // into the secret directly so tokens are not reusable across sessions.
@@ -89,30 +121,19 @@ const make_login_handler = (
       console.error(
         "[login] no session on login POST — cookie missing or unknown",
       );
-      return error_response(
-        403,
-        "Session manquante",
-        "Votre session a expiré ou votre navigateur bloque les cookies.",
-      );
+      return error_response(login_session_missing, config);
     }
 
     if (!(await verify_csrf(req, config.SESSION_SECRET, session.session_id))) {
       console.error(
         `[login] invalid CSRF token for session ${session.session_id}`,
       );
-      return error_response(
-        403,
-        "Session expirée",
-        "Le formulaire n'est plus valide, veuillez réessayer.",
-      );
+      return error_response(csrf_invalid, config);
     }
 
     const provider_config = await get_provider_config(config);
     const nonce = client.randomNonce();
     const state = client.randomState();
-
-    // Reuse the existing session — no new cookie needed.
-    session_store.set(session.session_id, { nonce, state });
 
     const redirect_url = client.buildAuthorizationUrl(
       provider_config,
@@ -124,6 +145,13 @@ const make_login_handler = (
         ...extra_params,
       }),
     );
+
+    // Reuse the existing session — no new cookie needed.
+    session_store.set(session.session_id, {
+      authorization_url: redirect_url.href,
+      nonce,
+      state,
+    });
 
     return new Response(null, {
       status: 302,
@@ -142,11 +170,7 @@ const handle_callback = async (
     console.error(
       "[login-callback] no session on callback — cookie missing, unknown, or store wiped by a restart",
     );
-    return error_response(
-      400,
-      "Session introuvable",
-      "Votre session a expiré pendant la connexion, veuillez réessayer.",
-    );
+    return error_response(callback_session_missing, config);
   }
 
   // Replayed callback (refresh/back button): the state was already consumed
@@ -214,11 +238,7 @@ const handle_logout = async (
     console.error(
       `[logout] invalid CSRF token for session ${session.session_id}`,
     );
-    return error_response(
-      403,
-      "Session expirée",
-      "Le formulaire n'est plus valide, veuillez réessayer.",
-    );
+    return error_response(csrf_invalid, config);
   }
 
   const id_token_hint = session.data.id_token_hint;
@@ -249,16 +269,14 @@ export function create_server(
   session_store: SessionStore,
   config: AppConfig,
 ) {
+  const diagnoses = create_sealer(config.SESSION_SECRET, "diagnostic");
+  const prescriptions = create_sealer(config.SESSION_SECRET, "ordonnance");
+
   return Bun.serve({
     port,
     error(error) {
       log_error("server", error);
-      return error_response(
-        500,
-        "Erreur inattendue",
-        "Essayez de rafraîchir la page ou bien réessayez plus tard.",
-        "/dsfr/artwork/pictograms/system/connection-lost.svg",
-      );
+      return error_response(explain_error(error), config);
     },
     routes: {
       "/": async (req) => {
@@ -362,6 +380,62 @@ export function create_server(
       "/logout": {
         POST: (req) => handle_logout(req, config, session_store),
       },
+      "/ordonnance": {
+        POST: async (req) => {
+          const form = Object.fromEntries(await req.formData());
+          const patient = patient_schema.safeParse(form);
+          const diagnosis =
+            typeof form.diagnosis === "string"
+              ? await diagnoses.unseal(form.diagnosis, error_page_schema)
+              : undefined;
+          if (!patient.success || !diagnosis) {
+            return plain_error_response(prescription_incomplete);
+          }
+
+          const session = await session_store.get(req);
+          const token = await prescriptions.seal({
+            authorization_url: session?.data.authorization_url,
+            diagnosis,
+            issued_at: Date.now(),
+            patient: patient.data,
+          });
+          return new Response(null, {
+            status: 303,
+            headers: { Location: `/ordonnance/${token}` },
+          });
+        },
+      },
+      "/ordonnance/:token": {
+        GET: async (req) => {
+          const prescription = await prescriptions.unseal(
+            req.params.token,
+            prescription_schema,
+          );
+          if (!prescription) {
+            return plain_error_response(prescription_unreadable);
+          }
+          if (Date.now() > prescription.issued_at + prescription_lifetime_ms) {
+            return plain_error_response(prescription_expired);
+          }
+          return new Response(
+            render_prescription({
+              prescription,
+              reference: new Bun.CryptoHasher("sha256")
+                .update(req.params.token)
+                .digest("hex")
+                .slice(0, 8)
+                .toUpperCase(),
+              share_url: `${config.HOST}/ordonnance/${req.params.token}`,
+            }),
+            {
+              headers: {
+                "Cache-Control": "private, no-store",
+                "Content-Type": "text/html; charset=utf-8",
+              },
+            },
+          );
+        },
+      },
     },
     async fetch(req) {
       const { pathname } = new URL(req.url);
@@ -379,11 +453,7 @@ export function create_server(
         );
       }
 
-      return error_response(
-        404,
-        "Page non trouvée",
-        "La page que vous cherchez est introuvable.",
-      );
+      return plain_error_response(not_found);
     },
   });
 }

@@ -1,4 +1,5 @@
 export interface SessionData {
+  authorization_url?: string;
   userinfo?: Record<string, unknown>;
   idtoken?: Record<string, unknown>;
   id_token_hint?: string;
