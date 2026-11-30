@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { parse_config } from "./config";
+import { set_log_level } from "./log";
 import { create_sealer } from "./prescription";
 import { create_server } from "./server";
 import { create_session_store } from "./session";
 
 const config = parse_config();
+set_log_level(config.LOG_LEVEL);
 
 let server: ReturnType<typeof create_server>;
 

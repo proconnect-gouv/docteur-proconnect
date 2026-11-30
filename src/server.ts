@@ -1,6 +1,13 @@
 import * as client from "openid-client";
+import { create_app, type Middleware } from "./bun_middleware";
 import type { AppConfig } from "./config";
 import { create_dev_oidc_handler } from "./dev/oidc_provider";
+import {
+  current_request_id,
+  exception_attributes,
+  log,
+  with_request_id,
+} from "./log";
 import {
   create_sealer,
   patient_schema,
@@ -39,12 +46,12 @@ const obj_to_url_params = (obj: Record<string, unknown>): URLSearchParams => {
   return new URLSearchParams(entries);
 };
 
-const get_provider_config = (config: AppConfig) => {
+const get_provider_config = async (config: AppConfig) => {
   const config_options =
     config.IS_HTTP_PROTOCOL_FORBIDDEN === "True"
       ? undefined
       : { execute: [client.allowInsecureRequests] };
-  return client.discovery(
+  const provider_config = await client.discovery(
     new URL(config.PC_PROVIDER),
     config.PC_CLIENT_ID,
     {
@@ -54,19 +61,18 @@ const get_provider_config = (config: AppConfig) => {
     client.ClientSecretPost(config.PC_CLIENT_SECRET),
     config_options,
   );
+  log.debug("oidc.discovery.completed", {
+    issuer: provider_config.serverMetadata().issuer,
+  });
+  return provider_config;
 };
 
-// Log an error with its full cause chain — oauth4webapi attaches the
-// offending response/params as error.cause, which is where the actual
-// diagnosis usually lives.
-const log_error = (context: string, error: unknown): void => {
-  console.error(`[${context}]`, error);
-  let cause = error instanceof Error ? error.cause : undefined;
-  while (cause !== undefined) {
-    console.error(`[${context}] caused by:`, cause);
-    cause = cause instanceof Error ? cause.cause : undefined;
-  }
-};
+const prescription_reference = (token: string) =>
+  new Bun.CryptoHasher("sha256")
+    .update(token)
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
 
 const html_response = (html: string, status: number): Response =>
   new Response(html, {
@@ -74,11 +80,25 @@ const html_response = (html: string, status: number): Response =>
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
 
+const add_request_id = (page: ErrorPage): ErrorPage => {
+  const request_id = current_request_id();
+  return request_id
+    ? {
+        ...page,
+        details: [
+          ...(page.details ?? []),
+          ["Identifiant de la requête", request_id],
+        ],
+      }
+    : page;
+};
+
 const error_response = async (
-  page: ErrorPage,
+  diagnosis: ErrorPage,
   config: Pick<AppConfig, "SESSION_SECRET">,
-): Promise<Response> =>
-  html_response(
+): Promise<Response> => {
+  const page = add_request_id(diagnosis);
+  return html_response(
     render_error(
       page,
       render_prescription_form(
@@ -87,9 +107,12 @@ const error_response = async (
     ),
     page.status,
   );
+};
 
-const plain_error_response = (page: ErrorPage): Response =>
-  html_response(render_error(page, ""), page.status);
+const plain_error_response = (diagnosis: ErrorPage): Response => {
+  const page = add_request_id(diagnosis);
+  return html_response(render_error(page, ""), page.status);
+};
 
 // sessionId binding is not yet implemented in Bun 1.3.14 — encode session_id
 // into the secret directly so tokens are not reusable across sessions.
@@ -118,16 +141,12 @@ const make_login_handler = (
     // Session is created at GET / so the CSRF token is already bound to it.
     const session = await session_store.get(req);
     if (!session) {
-      console.error(
-        "[login] no session on login POST — cookie missing or unknown",
-      );
+      log.warn("login.session.missing");
       return error_response(login_session_missing, config);
     }
 
     if (!(await verify_csrf(req, config.SESSION_SECRET, session.session_id))) {
-      console.error(
-        `[login] invalid CSRF token for session ${session.session_id}`,
-      );
+      log.warn("login.csrf.rejected");
       return error_response(csrf_invalid, config);
     }
 
@@ -152,6 +171,12 @@ const make_login_handler = (
       nonce,
       state,
     });
+    log.debug("login.redirected", {
+      authorization_endpoint:
+        provider_config.serverMetadata().authorization_endpoint,
+      extra_params,
+      scope: config.PC_SCOPES,
+    });
 
     return new Response(null, {
       status: 302,
@@ -167,18 +192,14 @@ const handle_callback = async (
 ): Promise<Response> => {
   const session = await session_store.get(req);
   if (!session) {
-    console.error(
-      "[login-callback] no session on callback — cookie missing, unknown, or store wiped by a restart",
-    );
+    log.warn("login_callback.session.missing");
     return error_response(callback_session_missing, config);
   }
 
   // Replayed callback (refresh/back button): the state was already consumed
   // by a previous pass — send the user home instead of failing the grant.
   if (!session.data.state) {
-    console.error(
-      `[login-callback] replayed callback for session ${session.session_id} — no pending state, redirecting home`,
-    );
+    log.info("login_callback.replayed");
     return new Response(null, { status: 302, headers: { Location: "/" } });
   }
 
@@ -209,11 +230,19 @@ const handle_callback = async (
   );
 
   const claims = tokens.claims();
+  log.debug("token.exchanged", {
+    acr: claims?.acr,
+    amr: claims?.amr,
+    expires_in: tokens.expires_in,
+    scope: tokens.scope,
+    token_type: tokens.token_type,
+  });
   const userinfo = await client.fetchUserInfo(
     provider_config,
     tokens.access_token,
     claims?.sub ?? "",
   );
+  log.debug("userinfo.fetched", { claim_names: Object.keys(userinfo) });
 
   session_store.set(session.session_id, {
     userinfo: userinfo as Record<string, unknown>,
@@ -235,14 +264,15 @@ const handle_logout = async (
     return new Response(null, { status: 302, headers: { Location: "/" } });
 
   if (!(await verify_csrf(req, config.SESSION_SECRET, session.session_id))) {
-    console.error(
-      `[logout] invalid CSRF token for session ${session.session_id}`,
-    );
+    log.warn("logout.csrf.rejected");
     return error_response(csrf_invalid, config);
   }
 
   const id_token_hint = session.data.id_token_hint;
   session_store.delete(session.session_id);
+  log.debug("session.deleted", {
+    has_id_token_hint: id_token_hint !== undefined,
+  });
 
   if (!id_token_hint) {
     return new Response(null, { status: 302, headers: { Location: "/" } });
@@ -264,6 +294,32 @@ const handle_logout = async (
   });
 };
 
+const access_log: Middleware = (req, route, next) => {
+  const incoming_id = req.headers.get("x-request-id");
+  const request_id =
+    incoming_id && /^[\w.-]{1,128}$/.test(incoming_id)
+      ? incoming_id
+      : crypto.randomUUID();
+  return with_request_id(request_id, async () => {
+    const started_at = performance.now();
+    const response = await next();
+    log.info("http.server.request.completed", {
+      duration_ms: Math.round(performance.now() - started_at),
+      "http.request.method": req.method,
+      "http.response.status_code": response.status,
+      ...(route
+        ? { "http.route": route }
+        : {
+            "url.path": new URL(req.url).pathname.replace(
+              /^\/ordonnance\/[^/]+/,
+              "/ordonnance/:token",
+            ),
+          }),
+    });
+    return response;
+  });
+};
+
 export function create_server(
   port: number | string,
   session_store: SessionStore,
@@ -272,14 +328,27 @@ export function create_server(
   const diagnoses = create_sealer(config.SESSION_SECRET, "diagnostic");
   const prescriptions = create_sealer(config.SESSION_SECRET, "ordonnance");
 
+  const { fallback, route } = create_app({
+    middleware: access_log,
+    on_error: (error) => {
+      const page = explain_error(error);
+      log[page.status < 500 ? "warn" : "error"](
+        "http.server.request.exception",
+        {
+          ...exception_attributes(error),
+          diagnosis_details: page.details,
+          diagnosis_title: page.title,
+          "http.response.status_code": page.status,
+        },
+      );
+      return error_response(page, config);
+    },
+  });
+
   return Bun.serve({
     port,
-    error(error) {
-      log_error("server", error);
-      return error_response(explain_error(error), config);
-    },
-    routes: {
-      "/": async (req) => {
+    routes: Object.fromEntries([
+      route("/", async (req) => {
         let session = await session_store.get(req);
         let new_cookie: string | null = null;
 
@@ -305,15 +374,15 @@ export function create_server(
         if (new_cookie) headers.set("Set-Cookie", new_cookie);
 
         return new Response(html, { headers });
-      },
-      "/common.css": new Response(Bun.file(`${root}/public/common.css`)),
-      "/welcome.svg": new Response(Bun.file(`${root}/public/welcome.svg`)),
-      "/login": {
+      }),
+      ["/common.css", new Response(Bun.file(`${root}/public/common.css`))],
+      ["/welcome.svg", new Response(Bun.file(`${root}/public/welcome.svg`))],
+      route("/login", {
         POST: make_login_handler(config, session_store, {
           claims: { id_token: { acr: null, amr: null, auth_time: null } },
         }),
-      },
-      "/force-2fa": {
+      }),
+      route("/force-2fa", {
         POST: make_login_handler(config, session_store, {
           login_type: "force_2fa",
           claims: {
@@ -334,8 +403,8 @@ export function create_server(
             },
           },
         }),
-      },
-      "/force-certification-dirigeant": {
+      }),
+      route("/force-certification-dirigeant", {
         POST: make_login_handler(config, session_store, {
           login_type: "certification_dirigeant",
           claims: {
@@ -352,8 +421,8 @@ export function create_server(
             },
           },
         }),
-      },
-      "/login-full-acr": {
+      }),
+      route("/login-full-acr", {
         POST: make_login_handler(config, session_store, {
           login_type: "login_full_acr",
           claims: {
@@ -373,14 +442,14 @@ export function create_server(
             },
           },
         }),
-      },
-      "/login-callback": {
+      }),
+      route("/login-callback", {
         GET: (req) => handle_callback(req, config, session_store),
-      },
-      "/logout": {
+      }),
+      route("/logout", {
         POST: (req) => handle_logout(req, config, session_store),
-      },
-      "/ordonnance": {
+      }),
+      route("/ordonnance", {
         POST: async (req) => {
           const form = Object.fromEntries(await req.formData());
           const patient = patient_schema.safeParse(form);
@@ -389,6 +458,12 @@ export function create_server(
               ? await diagnoses.unseal(form.diagnosis, error_page_schema)
               : undefined;
           if (!patient.success || !diagnosis) {
+            log.info("prescription.incomplete", {
+              diagnosis_readable: diagnosis !== undefined,
+              invalid_fields: patient.success
+                ? []
+                : patient.error.issues.map(({ path }) => path.join(".")),
+            });
             return plain_error_response(prescription_incomplete);
           }
 
@@ -399,32 +474,39 @@ export function create_server(
             issued_at: Date.now(),
             patient: patient.data,
           });
+          log.debug("prescription.issued", {
+            diagnosis_title: diagnosis.title,
+            reference: prescription_reference(token),
+          });
           return new Response(null, {
             status: 303,
             headers: { Location: `/ordonnance/${token}` },
           });
         },
-      },
-      "/ordonnance/:token": {
+      }),
+      route("/ordonnance/:token", {
         GET: async (req) => {
+          const reference = prescription_reference(req.params.token);
           const prescription = await prescriptions.unseal(
             req.params.token,
             prescription_schema,
           );
           if (!prescription) {
+            log.info("prescription.unreadable", { reference });
             return plain_error_response(prescription_unreadable);
           }
           if (Date.now() > prescription.issued_at + prescription_lifetime_ms) {
+            log.info("prescription.expired", {
+              issued_at: new Date(prescription.issued_at).toISOString(),
+              reference,
+            });
             return plain_error_response(prescription_expired);
           }
+          log.debug("prescription.viewed", { reference });
           return new Response(
             render_prescription({
               prescription,
-              reference: new Bun.CryptoHasher("sha256")
-                .update(req.params.token)
-                .digest("hex")
-                .slice(0, 8)
-                .toUpperCase(),
+              reference,
               share_url: `${config.HOST}/ordonnance/${req.params.token}`,
             }),
             {
@@ -435,25 +517,15 @@ export function create_server(
             },
           );
         },
-      },
-    },
-    async fetch(req) {
-      const { pathname } = new URL(req.url);
-
+      }),
+      ["/dsfr/*", { dir: `${root}/node_modules/@gouvfr/dsfr/dist` }],
+    ]),
+    fetch: fallback(async (req) => {
       if (dev_oidc) {
         const dev_response = await dev_oidc(req);
         if (dev_response) return dev_response;
       }
-
-      if (pathname.startsWith("/dsfr/")) {
-        return new Response(
-          Bun.file(
-            `${root}/node_modules/@gouvfr/dsfr/dist${pathname.slice("/dsfr".length)}`,
-          ),
-        );
-      }
-
       return plain_error_response(not_found);
-    },
+    }),
   });
 }
