@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { severities } from "./log";
 
 const config_schema = z.object({
   ACR_VALUE_FOR_CERTIFICATION_DIRIGEANT_2FA: z.string(),
@@ -14,6 +15,7 @@ const config_schema = z.object({
   CALLBACK_URL: z.string(),
   HOST: z.string(),
   IS_HTTP_PROTOCOL_FORBIDDEN: z.enum(["True", "False"]).default("True"),
+  LOG_LEVEL: z.enum(severities).default("INFO"),
   NODE_ENV: z
     .enum(["development", "production", "test"])
     .default("development"),

@@ -1,3 +1,5 @@
+import { add_request_attributes, log } from "./log";
+
 export interface SessionData {
   authorization_url?: string;
   userinfo?: Record<string, unknown>;
@@ -67,6 +69,14 @@ export function create_session_store(secret: string) {
     return `pc_session=${session_id}.${sig}; HttpOnly; SameSite=Lax; Path=/${secure}`;
   };
 
+  const add_session_to_request = (session_id: string) =>
+    add_request_attributes({
+      session_id_hash: new Bun.CryptoHasher("sha256")
+        .update(session_id)
+        .digest("hex")
+        .slice(0, 16),
+    });
+
   return {
     get: async (
       req: Request,
@@ -75,6 +85,7 @@ export function create_session_store(secret: string) {
       if (!session_id) return null;
       const data = store.get(session_id);
       if (!data) return null;
+      add_session_to_request(session_id);
       return { session_id, data };
     },
 
@@ -83,6 +94,8 @@ export function create_session_store(secret: string) {
     ): Promise<{ session_id: string; cookie: string }> => {
       const session_id = crypto.randomUUID();
       store.set(session_id, {});
+      add_session_to_request(session_id);
+      log.debug("session.created");
       const cookie = await make_cookie(session_id, node_env);
       return { session_id, cookie };
     },
