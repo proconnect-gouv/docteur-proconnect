@@ -6,7 +6,15 @@ export const escape_html = (s: string): string =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-export function render_layout(title: string, content: string): string {
+export function render_document({
+  body,
+  body_class = "",
+  title,
+}: {
+  body: string;
+  body_class?: string;
+  title: string;
+}): string {
   return `<!doctype html>
 <html lang="fr-FR">
   <head>
@@ -21,7 +29,17 @@ export function render_layout(title: string, content: string): string {
     <link rel="stylesheet" href="/dsfr/dsfr.min.css" />
     <link rel="stylesheet" href="/dsfr/utility/utility.min.css" />
   </head>
-  <body>
+  <body class="${body_class}">
+    ${body}
+    <script src="/dsfr/dsfr.module.min.js" type="module"></script>
+    <script src="/dsfr/dsfr.nomodule.min.js" nomodule></script>
+  </body>
+</html>`;
+}
+
+export function render_layout(title: string, content: string): string {
+  return render_document({
+    body: `
     <div class="pc-cowboy-shot">
       <header role="banner" class="fr-header">
         <div class="fr-header__body">
@@ -123,10 +141,7 @@ export function render_layout(title: string, content: string): string {
           </div>
         </div>
       </div>
-    </footer>
-
-    <script src="/dsfr/dsfr.module.min.js" type="module"></script>
-    <script src="/dsfr/dsfr.nomodule.min.js" nomodule></script>
-  </body>
-</html>`;
+    </footer>`,
+    title,
+  });
 }
